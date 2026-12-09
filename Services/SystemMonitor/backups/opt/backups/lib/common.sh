@@ -3,12 +3,12 @@
 
 set -euo pipefail
 
-BACKUP_ETC="/etc/backups"
-BACKUP_LOG_DIR="/var/log/vfp-backup"
-BACKUP_STATE_DIR="/var/lib/vfp-backup/status"
-BACKUP_RUNNING_DIR="/var/lib/vfp-backup/running"
-BACKUP_STAGING_DIR="/var/lib/vfp-backup/staging"
-BACKUP_LOCK_DIR="/run/lock/vfp-backup"
+BACKUP_ETC="${BACKUP_ETC:-/etc/backups}"
+BACKUP_LOG_DIR="${BACKUP_LOG_DIR:-/var/log/vfp-backup}"
+BACKUP_STATE_DIR="${BACKUP_STATE_DIR:-/var/lib/vfp-backup/status}"
+BACKUP_RUNNING_DIR="${BACKUP_RUNNING_DIR:-/var/lib/vfp-backup/running}"
+BACKUP_STAGING_DIR="${BACKUP_STAGING_DIR:-/var/lib/vfp-backup/staging}"
+BACKUP_LOCK_DIR="${BACKUP_LOCK_DIR:-/run/lock/vfp-backup}"
 
 # Load global defaults if present
 if [[ -f "$BACKUP_ETC/backup.conf" ]]; then
@@ -18,6 +18,9 @@ fi
 
 VERIFY_ARCHIVE="${VERIFY_ARCHIVE:-1}"
 LOCK_WAIT_SECS="${LOCK_WAIT_SECS:-300}"
+TAR_CHANGE_RETRIES="${TAR_CHANGE_RETRIES:-1}"
+TAR_CHANGE_RETRY_DELAY="${TAR_CHANGE_RETRY_DELAY:-5}"
+SQL_READY_WAIT_SECS="${SQL_READY_WAIT_SECS:-180}"
 CIFS_UID="${CIFS_UID:-1000}"
 CIFS_GID="${CIFS_GID:-1000}"
 
@@ -43,6 +46,138 @@ tar_compress_args() {
   else
     printf '%s\n' "-z"
   fi
+}
+
+# Create a .tar.gz archive for live files (e.g. active VFP DBFs).
+# GNU tar exit codes:
+#   0   = clean success
+#   1   = non-fatal warning ("file changed as we read it", etc.) — retries up to
+#         TAR_CHANGE_RETRIES times for a clean snapshot, then accepts with warning
+#   >=2 = fatal error (missing/unreadable file, I/O or compressor failure)
+# Sets TAR_LAST_RC and TAR_HAD_LIVE_CHANGES (0 or 1).
+TAR_LAST_RC=0
+TAR_HAD_LIVE_CHANGES=0
+
+tar_create_live_safe() {
+  local archive="$1"
+  shift
+
+  local -a tar_comp=()
+  mapfile -t tar_comp < <(tar_compress_args)
+
+  local attempt=0
+  local max_attempts=$((TAR_CHANGE_RETRIES + 1))
+  TAR_LAST_RC=0
+  TAR_HAD_LIVE_CHANGES=0
+
+  while (( attempt < max_attempts )); do
+    ((attempt++)) || true
+    rm -f "$archive"
+
+    local rc=0
+    tar -cf "$archive" "${tar_comp[@]}" "$@" >> "$LOG" 2>&1 || rc=$?
+    TAR_LAST_RC="$rc"
+
+    if [[ "$rc" -eq 0 ]]; then
+      TAR_HAD_LIVE_CHANGES=0
+      return 0
+    elif [[ "$rc" -eq 1 ]]; then
+      if (( attempt < max_attempts )); then
+        loud "WARN: Source file changed during tar (attempt $attempt/$max_attempts, exit 1) — retrying in ${TAR_CHANGE_RETRY_DELAY}s..."
+        sleep "$TAR_CHANGE_RETRY_DELAY"
+      else
+        TAR_HAD_LIVE_CHANGES=1
+        loud "WARN: Source file changed during tar (exit 1 after $max_attempts attempts) — continuing to integrity check"
+        return 0
+      fi
+    else
+      rm -f "$archive"
+      return "$rc"
+    fi
+  done
+}
+
+# Wait until all given files are non-empty, readable (not EBUSY/locked), and
+# no longer changing in size/mtime. Fast-paths immediately if a file is readable,
+# non-empty, and unmodified for at least $settle_secs.
+# Usage: wait_for_files_stable <timeout_secs> <check_interval_secs> <settle_secs> <file>...
+wait_for_files_stable() {
+  local timeout_secs="$1"
+  local check_interval="$2"
+  local settle_secs="$3"
+  shift 3
+
+  local -a files=("$@")
+  [[ "${#files[@]}" -gt 0 ]] || return 0
+
+  local deadline=$((SECONDS + timeout_secs))
+  local waited=0
+
+  while true; do
+    local now all_fast_ready=1 any_unreadable=0
+    now=$(date +%s)
+
+    unset sig1
+    declare -A sig1=()
+    local f meta size mtime
+    for f in "${files[@]}"; do
+      if [[ ! -f "$f" ]]; then
+        any_unreadable=1
+        all_fast_ready=0
+        break
+      fi
+      meta=$(stat -c '%s:%Y' "$f" 2>/dev/null || true)
+      size="${meta%%:*}"
+      mtime="${meta##*:}"
+      if [[ -z "$size" || "$size" -le 0 ]] || ! dd if="$f" bs=1 count=1 >/dev/null 2>&1; then
+        any_unreadable=1
+        all_fast_ready=0
+        break
+      fi
+      sig1["$f"]="$meta"
+      if (( now - mtime < settle_secs )); then
+        all_fast_ready=0
+      fi
+    done
+
+    if [[ "$all_fast_ready" -eq 1 ]]; then
+      return 0
+    fi
+
+    if [[ "$any_unreadable" -eq 0 ]]; then
+      if [[ "$waited" -eq 0 ]]; then
+        loud "Waiting for recently modified file(s) to finish writing..."
+        waited=1
+      fi
+      sleep "$check_interval"
+
+      local all_stable=1
+      for f in "${files[@]}"; do
+        meta=$(stat -c '%s:%Y' "$f" 2>/dev/null || true)
+        if [[ -z "$meta" || "$meta" != "${sig1[$f]}" ]] || ! dd if="$f" bs=1 count=1 >/dev/null 2>&1; then
+          all_stable=0
+          break
+        fi
+      done
+      if [[ "$all_stable" -eq 1 ]]; then
+        loud "Source file(s) are readable and stable."
+        return 0
+      fi
+    else
+      if [[ "$waited" -eq 0 ]]; then
+        loud "Waiting for busy/locked source file(s) to become readable..."
+        waited=1
+      fi
+      if (( SECONDS >= deadline )); then
+        return 1
+      fi
+      sleep "$check_interval"
+    fi
+
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+  done
 }
 
 # Verify a .tar.gz archive is non-empty and passes gzip integrity check

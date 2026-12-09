@@ -69,13 +69,18 @@
   let configsError = "";
   let configsBusy = false;
 
+  const activityPerPage = 5;
+  let activityData = { entries: [], total: 0, page: 1, pages: 1, per_page: activityPerPage };
+  let activityLoading = false;
+  let activitySeq = 0;
+
   $: targets = data?.targets || [];
   $: current = targets.find((target) => target.name === selected) || null;
   $: runningJobs = targets.reduce((sum, target) => sum + (target.jobs || []).filter((job) => job.is_running).length, 0);
   $: healthy = targets.filter((target) => target.status === "OK").length;
   $: attention = targets.filter((target) => ["FAIL", "STALE", "PARTIAL"].includes(target.status)).length;
   $: mounts = data?.health?.mounts || [];
-  $: activity = data?.activity || [];
+  $: activity = activityData.entries || [];
   $: currentConfig = configs.find((config) => config.id === configId) || null;
   $: if (targets.length && !targets.some((target) => target.name === selected)) selected = targets[0].name;
 
@@ -131,11 +136,29 @@
     }
   }
 
+  async function loadActivity(page = activityData.page) {
+    const seq = ++activitySeq;
+    activityLoading = true;
+    try {
+      const result = await api(`/backups/activity?page=${page}&per_page=${activityPerPage}`);
+      if (!stopped && seq === activitySeq) {
+        activityData = result;
+      }
+    } catch {
+      // Keep the last rendered activity page if a background poll fails.
+    } finally {
+      if (!stopped && seq === activitySeq) activityLoading = false;
+    }
+  }
+
   async function refresh() {
     if (loading) return;
     loading = true;
     try {
-      const result = await api("/backups/status");
+      const [result] = await Promise.all([
+        api("/backups/status"),
+        loadActivity(activityData.page),
+      ]);
       if (!stopped) {
         data = result;
         error = "";
@@ -208,6 +231,7 @@
       const result = await api("/backups/configs/save", { id: configId, content: configContent });
       configs = configs.map((c) => (c.id === configId ? { ...c, content: configContent } : c));
       notice(result.message);
+      loadActivity(1);
     } catch (e) {
       configsError = e.message;
     } finally {
@@ -340,6 +364,7 @@
     try {
       const result = await api("/backups/run", { scope, ...extra });
       notice(result.message);
+      activityData.page = 1;
       await refresh();
     } catch (e) {
       notice(e.message, "error");
@@ -418,6 +443,7 @@
     try {
       const result = await api("/backups/tools/test-notify", {});
       notice(result.message);
+      loadActivity(1);
     } catch (e) {
       notice(e.message, "error");
     } finally {
@@ -654,14 +680,28 @@
     </section>
   {/if}
 
-  <section class="panel backup-activity" aria-labelledby="backup-activity-title">
-    <div class="panel-heading"><div><h2 id="backup-activity-title">Recent activity</h2><p>Who ran, registered, or changed backup settings.</p></div></div>
+  <section class="panel backup-activity" aria-labelledby="backup-activity-title" aria-busy={activityLoading}>
+    <div class="panel-heading">
+      <div>
+        <h2 id="backup-activity-title">Recent activity <span class="count-badge">{activityData.total} event{activityData.total === 1 ? "" : "s"}</span></h2>
+        <p>Who ran, registered, or changed backup settings.</p>
+      </div>
+    </div>
     {#if activity.length}
       <div class="backup-activity-list">
         {#each activity as item (item.id)}
           <div><strong>{item.actor}</strong> · {item.action.replaceAll("_", " ")} <span class="status-pill pill-neutral">{item.target}</span><small>{time(item.at)} · {item.detail}</small></div>
         {/each}
       </div>
+      {#if activityData.pages > 1}
+        <div class="audit-pagination">
+          <span>Page {activityData.page} of {activityData.pages} · {activityData.total} events</span>
+          <div>
+            <button type="button" class="button button-secondary" disabled={activityLoading || activityData.page <= 1} on:click={() => loadActivity(activityData.page - 1)}><Icon name="back" />Previous</button>
+            <button type="button" class="button button-secondary" disabled={activityLoading || activityData.page >= activityData.pages} on:click={() => loadActivity(activityData.page + 1)}>Next<Icon name="arrow" /></button>
+          </div>
+        </div>
+      {/if}
     {:else}
       <div class="empty-state"><p>No backup activity recorded yet.</p></div>
     {/if}

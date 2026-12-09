@@ -93,10 +93,10 @@ class Store:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=15)
+        db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         try:
-            db.execute('PRAGMA busy_timeout=15000')
+            db.execute('PRAGMA busy_timeout=30000')
             with db:
                 yield db
         finally:
@@ -272,9 +272,24 @@ class Store:
             db.execute('UPDATE fast_scan SET state=?,updated_at=?,finished_at=?,error=? WHERE id=1',
                        (state, now, now, error))
 
-    def fast_actions(self):
+    def fast_actions(self, limit=20):
         with self.connect() as db:
-            return [dict(r) for r in db.execute('SELECT * FROM fast_actions ORDER BY rowid DESC LIMIT 20')]
+            return [dict(r) for r in db.execute('SELECT * FROM fast_actions ORDER BY rowid DESC LIMIT ?', (limit,))]
+
+    def fast_actions_page(self, page=1, per_page=5):
+        per_page = max(1, min(50, int(per_page)))
+        with self.connect() as db:
+            total = db.execute('SELECT COUNT(*) FROM fast_actions').fetchone()[0]
+            pages = max(1, (total + per_page - 1) // per_page)
+            page = max(1, min(int(page), pages))
+            entries = [
+                dict(r)
+                for r in db.execute(
+                    'SELECT * FROM fast_actions ORDER BY rowid DESC LIMIT ? OFFSET ?',
+                    (per_page, (page - 1) * per_page),
+                )
+            ]
+            return dict(entries=entries, total=total, page=page, pages=pages, per_page=per_page)
 
     def request_fast_action(self, job_id, station, period, action, actor, now):
         with self.connect() as db:
@@ -431,3 +446,18 @@ class Store:
                     (limit,),
                 )
             ]
+
+    def backup_events_page(self, page=1, per_page=5):
+        per_page = max(1, min(50, int(per_page)))
+        with self.connect() as db:
+            total = db.execute('SELECT COUNT(*) FROM backup_events').fetchone()[0]
+            pages = max(1, (total + per_page - 1) // per_page)
+            page = max(1, min(int(page), pages))
+            entries = [
+                dict(r)
+                for r in db.execute(
+                    'SELECT id,at,actor,action,target,detail FROM backup_events ORDER BY id DESC LIMIT ? OFFSET ?',
+                    (per_page, (page - 1) * per_page),
+                )
+            ]
+            return dict(entries=entries, total=total, page=page, pages=pages, per_page=per_page)

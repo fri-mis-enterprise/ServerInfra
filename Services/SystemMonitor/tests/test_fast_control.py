@@ -152,3 +152,36 @@ def test_action_api_requires_auth_csrf_and_explicit_enable(rig):
     assert post(enabled, '/fast/action', body).status_code == 202
     assert post(enabled, '/fast/action', body).json['action']['id'] == body['request_id']
     assert post(enabled, '/fast/scan', {'station': 'fastsyg'}).status_code == 409
+
+
+def test_fast_actions_pagination_and_queued_scan_stalled(rig):
+    from datetime import timedelta
+    service, _, _ = rig([])
+    now = utcnow()
+    for idx in range(7):
+        job_id = f'{idx:032x}'
+        service.store.request_fast_action(job_id, 'fastsyg', '2026-09', 'open', 'mis', stamp(now))
+        service.store.fast_action_state(job_id, 'completed', stamp(now), records=10, changed=10)
+
+    stale_queued = stamp(now - timedelta(minutes=5))
+    service.store.request_fast_scan(None, stale_queued, 'mis')
+
+    client = create_app(settings(writes=False), service).test_client()
+    assert client.get(BASE + '/fast/actions').status_code == 401
+    sign_in(client)
+
+    status = client.get(BASE + '/fast/status').json
+    assert status['scan']['state'] == 'queued'
+    assert status['scan']['stalled'] is True
+
+    page1 = client.get(BASE + '/fast/actions?page=1&per_page=5').json
+    assert page1['total'] == 7
+    assert page1['page'] == 1
+    assert page1['pages'] == 2
+    assert len(page1['entries']) == 5
+    assert page1['entries'][0]['id'] == f'{6:032x}'
+
+    page2 = client.get(BASE + '/fast/actions?page=2&per_page=5').json
+    assert page2['page'] == 2
+    assert len(page2['entries']) == 2
+    assert page2['entries'][-1]['id'] == f'{0:032x}'

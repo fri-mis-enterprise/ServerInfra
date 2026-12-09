@@ -78,8 +78,13 @@ def main():
             return
         while not stop.is_set():
             from .fast_control import process_requested_action
-            if not process_requested_action(settings.fast_root, store, settings.fast_writes, stop):
-                process_requested_scan(settings.fast_root, store, stop)
+            try:
+                if not process_requested_action(settings.fast_root, store, settings.fast_writes, stop):
+                    process_requested_scan(settings.fast_root, store, stop)
+            except Exception:
+                logging.exception('FAST worker loop error; retrying shortly')
+                stop.wait(2)
+                continue
             stop.wait(1)  # Poll local SQLite only; an idle worker never accesses FAST.
 
 

@@ -16,6 +16,10 @@
   let scanDismissed = false;
   let target = null;
   let actionBusy = false;
+  const actionsPerPage = 5;
+  let actionsData = { entries: [], total: 0, page: 1, pages: 1, per_page: actionsPerPage };
+  let actionsLoading = false;
+  let actionsSeq = 0;
   const labels = {
     closed_records_present: "Closing records present",
     open_deleted: "Open · deleted records",
@@ -35,13 +39,29 @@
   $: attention = stations.filter(s => s.status !== "closed_records_present" && !(s.generation_excluded && s.status === "missing")).length;
   $: periodLabel = period ? `${months[Number(period.slice(5))]} ${period.slice(0, 4)}` : "Selected period";
 
+  async function loadActions(page = actionsData.page) {
+    const seq = ++actionsSeq;
+    actionsLoading = true;
+    try {
+      const result = await api(`/fast/actions?page=${page}&per_page=${actionsPerPage}`);
+      if (!stopped && seq === actionsSeq) actionsData = result;
+    } catch {
+      // Keep the last rendered page on transient refresh errors.
+    } finally {
+      if (!stopped && seq === actionsSeq) actionsLoading = false;
+    }
+  }
+
   async function refresh() {
     if (loading) return;
     const requested = period;
     let changed = false;
     loading = true;
     try {
-      const result = await api(`/fast/status${requested ? `?period=${encodeURIComponent(requested)}` : ""}`);
+      const [result] = await Promise.all([
+        api(`/fast/status${requested ? `?period=${encodeURIComponent(requested)}` : ""}`),
+        loadActions(actionsData.page),
+      ]);
       if (!stopped && requested === period) {
         data = result;
         period = result.period;
@@ -83,6 +103,7 @@
       const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
       await api('/fast/action', { ...requested, request_id });
       actionDialog.close();
+      actionsData.page = 1;
       notice(`${requested.action === 'open' ? 'Opening' : 'Closing'} requested for ${requested.station}.`);
     } catch (e) { notice(e.message, 'error'); }
     finally { target = null; actionBusy = false; await refresh(); }
@@ -90,7 +111,7 @@
   async function resumeAction(job) {
     if (actionBusy) return;
     actionBusy = true;
-    try { await api(`/fast/action/${job.id}/resume`, {}); notice('Recovery requested.'); }
+    try { await api(`/fast/action/${job.id}/resume`, {}); actionsData.page = 1; notice('Recovery requested.'); }
     catch (e) { notice(e.message, 'error'); }
     finally { actionBusy = false; await refresh(); }
   }
@@ -130,8 +151,8 @@
   <div class="refresh-bar" class:refresh-warning={!!data.scan?.error || data.scan?.stalled || !!error}>
     <span class="refresh-message"><span class="status-dot"></span>
       {#if !data.scan}No station scan yet. Choose Scan all stations to begin.
+      {:else if data.scan.stalled}{data.scan.state === "queued" ? `Scan has been queued without worker pickup since ${time(data.scan.requested_at)}. Check the FAST scan worker.` : `Station scan has stopped reporting progress. Last update ${time(data.scan.updated_at)}.`}
       {:else if data.scan.state === "queued"}Scan queued for {data.scan.station || "all stations"} at {time(data.scan.requested_at)}. Waiting for the scan worker.
-      {:else if data.scan.stalled}Station scan has stopped reporting progress. Last update {time(data.scan.updated_at)}.
       {:else if data.scan.state === "error"}Station scan failed. Last successful station results are retained.
       {:else if data.scan.state === "scanning"}Scanning {data.scan.station || "all stations"}: {data.scan.processed}{data.scan.total ? ` / ${data.scan.total}` : " · finding monthly tables"}. Results appear as each station finishes.
       {:else if data.scan.state === "interrupted"}Scan interrupted. Last update {time(data.scan.updated_at)}. Request another scan when ready.
@@ -172,19 +193,40 @@
     </div>{:else}<div class="empty-state"><h3>{stations.length ? 'No matching stations' : 'No saved station observations'}</h3><p>{stations.length ? 'Try another station name or status.' : 'Choose Scan all stations to discover stations.'}</p></div>{/if}
     <div class="panel-footnote"><Icon name="clock" />Refresh view and period changes read saved results only. FAST files are accessed only when you request a scan or period operation.</div>
   </section>
-  {#if data.actions?.length}<section class="panel fast-action-history"><div class="panel-heading"><h2>Recent period operations</h2></div><div class="fast-history-list">
-    {#each data.actions.slice(0, 8) as job}<div><strong>{job.station}</strong> · {job.period} · {job.action} <span class="status-pill" class:pill-success={job.state === 'completed'} class:pill-warning={job.state !== 'completed'}>{job.state.replaceAll('_', ' ')}</span><small> by {job.actor} · {time(job.updated_at)}{job.state === 'completed' ? ` · ${job.changed} of ${job.records} records changed` : ''}</small>{#if job.error}<small class="field-warning">{job.error}</small>{/if}</div>{/each}
-  </div></section>{/if}
+  {#if actionsData.total > 0}
+    <section class="panel fast-action-history" aria-busy={actionsLoading}>
+      <div class="panel-heading">
+        <div>
+          <h2>Recent period operations <span class="count-badge">{actionsData.total} operation{actionsData.total === 1 ? "" : "s"}</span></h2>
+          <p>Manual FAST period open and close history.</p>
+        </div>
+      </div>
+      <div class="fast-history-list">
+        {#each actionsData.entries as job (job.id)}
+          <div><strong>{job.station}</strong> · {job.period} · {job.action} <span class="status-pill" class:pill-success={job.state === 'completed'} class:pill-warning={job.state !== 'completed'}>{job.state.replaceAll('_', ' ')}</span><small> by {job.actor} · {time(job.updated_at)}{job.state === 'completed' ? ` · ${job.changed} of ${job.records} records changed` : ''}</small>{#if job.error}<small class="field-warning">{job.error}</small>{/if}</div>
+        {/each}
+      </div>
+      {#if actionsData.pages > 1}
+        <div class="audit-pagination">
+          <span>Page {actionsData.page} of {actionsData.pages} · {actionsData.total} operations</span>
+          <div>
+            <button type="button" class="button button-secondary" disabled={actionsLoading || actionsData.page <= 1} on:click={() => loadActions(actionsData.page - 1)}><Icon name="back" />Previous</button>
+            <button type="button" class="button button-secondary" disabled={actionsLoading || actionsData.page >= actionsData.pages} on:click={() => loadActions(actionsData.page + 1)}>Next<Icon name="arrow" /></button>
+          </div>
+        </div>
+      {/if}
+    </section>
+  {/if}
 {:else if !error}<p class="refresh-note" role="status">Loading FAST period observations…</p>{/if}
 <dialog bind:this={scanDialog} on:close={() => { scanDismissed = scanActive; }} aria-labelledby="fast-scan-title">
   <div class="dialog-content fast-progress-dialog">
     <span class="dialog-icon"><Icon name="refresh" /></span>
-    <h2 id="fast-scan-title">{scanActive ? 'Scanning stations' : data?.scan?.state === 'completed' ? 'Station scan finished' : 'Station scan stopped'}</h2>
+    <h2 id="fast-scan-title">{data?.scan?.stalled ? 'Station scan stalled' : scanActive ? 'Scanning stations' : data?.scan?.state === 'completed' ? 'Station scan finished' : 'Station scan stopped'}</h2>
     <p>{data?.scan?.station || 'All stations'} · {data?.scan?.state === 'queued' ? 'Waiting for the worker' : `${data?.scan?.processed || 0} of ${data?.scan?.total || 0} stations checked`}</p>
     <progress max={data?.scan?.total || 1} value={data?.scan?.processed || 0} aria-label="Station scan progress"></progress>
-    <p>{data?.scan?.total ? `${Math.round(100 * (data?.scan?.processed || 0) / data.scan.total)}% complete` : 'Finding station tables…'}{data?.scan?.failed ? ` · ${data.scan.failed} station${data.scan.failed === 1 ? '' : 's'} could not be read` : ''}</p>
+    <p>{data?.scan?.total ? `${Math.round(100 * (data?.scan?.processed || 0) / data.scan.total)}% complete` : data?.scan?.stalled ? 'Waiting for the FAST scan worker' : 'Finding station tables…'}{data?.scan?.failed ? ` · ${data.scan.failed} station${data.scan.failed === 1 ? '' : 's'} could not be read` : ''}</p>
     {#if data?.scan?.error}<p class="field-warning">{data.scan.error}</p>{/if}
-    {#if data?.scan?.stalled}<p class="field-warning">The worker has stopped reporting progress. Last update {time(data.scan.updated_at)}.</p>{/if}
+    {#if data?.scan?.stalled}<p class="field-warning">{data?.scan?.state === 'queued' ? `The FAST scan worker has not picked up this scan since ${time(data.scan.requested_at)}. Check that fast-worker is running.` : `The worker has stopped reporting progress. Last update ${time(data.scan.updated_at)}.`}</p>{/if}
     <div class="dialog-actions"><button class="button button-secondary" on:click={() => scanDialog.close()}>{scanActive ? 'View stations' : 'Done'}</button></div>
   </div>
 </dialog>

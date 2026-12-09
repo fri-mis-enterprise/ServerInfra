@@ -236,8 +236,11 @@ def create_app(settings=None, service=None, backup_bridge=None):
         scan = service.store.fast_scan()
         actions = service.store.fast_actions()
         if scan:
-            scan['stalled'] = (scan['state'] == 'scanning' and
-                               now - datetime.fromisoformat(scan['updated_at']) > timedelta(minutes=15))
+            updated = datetime.fromisoformat(scan['updated_at'])
+            scan['stalled'] = (
+                (scan['state'] == 'scanning' and now - updated > timedelta(minutes=15))
+                or (scan['state'] == 'queued' and now - updated > timedelta(minutes=2))
+            )
         stations = []
         for observation in service.store.fast_observations():
             successful = observation['successful_at']
@@ -258,6 +261,12 @@ def create_app(settings=None, service=None, backup_bridge=None):
                        read_only=not getattr(settings, 'fast_writes', False),
                        scan_mode='on_demand', stations=stations, scan=scan,
                        actions=actions)
+
+    @bp.get('/fast/actions')
+    def fast_actions_list():
+        page = request.args.get('page', 1, type=int) or 1
+        per_page = request.args.get('per_page', 5, type=int) or 5
+        return jsonify(**service.store.fast_actions_page(page=page, per_page=per_page))
 
     @bp.post('/fast/scan')
     def request_fast_scan():
@@ -370,6 +379,12 @@ def create_app(settings=None, service=None, backup_bridge=None):
         data['controls_enabled'] = getattr(settings, 'backup_controls', True)
         data['activity'] = service.store.backup_events(limit=25)
         return jsonify(**data)
+
+    @bp.get('/backups/activity')
+    def backups_activity():
+        page = request.args.get('page', 1, type=int) or 1
+        per_page = request.args.get('per_page', 5, type=int) or 5
+        return jsonify(**service.store.backup_events_page(page=page, per_page=per_page))
 
     @bp.get('/backups/preflight')
     def backups_preflight():

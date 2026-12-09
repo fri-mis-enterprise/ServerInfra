@@ -25,6 +25,7 @@ LOG="$BACKUP_LOG_DIR/fast_${TARGET}_${TIMESTAMP}.log"
 
 ARCHIVE_NAME="Fast_Backup_${TIMESTAMP}.tar.gz"
 LOCAL_ARCHIVE="$BACKUP_STAGING_DIR/${ARCHIVE_NAME}.${TARGET}.$$"
+LOCAL_ARCHIVE_VERIFIED=0
 SCRIPT_START=$SECONDS
 
 CURRENT_STATIONS=""
@@ -37,6 +38,9 @@ UPDATED_STATIONS=""
 cleanup() {
   rm -f "$CURRENT_STATIONS" "$NEW_STATION_LIST" "$REMOVED_STATION_LIST" \
         "$NEW_ENTRIES" "$UPDATED_MANIFEST" "$UPDATED_STATIONS" 2>/dev/null || true
+  if [[ "$LOCAL_ARCHIVE_VERIFIED" -eq 0 && -n "$LOCAL_ARCHIVE" ]]; then
+    rm -f "$LOCAL_ARCHIVE" 2>/dev/null || true
+  fi
   unmount_cifs_share "$MOUNT_POINT"
   clear_running "$STATUS_KEY"
 }
@@ -195,14 +199,14 @@ update_phase "$STATUS_KEY" "Compressing $FILE_COUNT files..."
 loud "Compressing $FILE_COUNT files locally..."
 rm -f "$LOCAL_ARCHIVE"
 
-mapfile -t TAR_COMP < <(tar_compress_args)
-if ! tar -cf "$LOCAL_ARCHIVE" "${TAR_COMP[@]}" -C "$FAST_SRC" -T "$MANIFEST" >> "$LOG" 2>&1; then
+if ! tar_create_live_safe "$LOCAL_ARCHIVE" -C "$FAST_SRC" -T "$MANIFEST"; then
   rm -f "$LOCAL_ARCHIVE"
-  fail "tar compression failed (manifest may be outdated: delete $MANIFEST to rebuild)"
+  fail "tar compression failed (exit $TAR_LAST_RC; manifest may be outdated: delete $MANIFEST to rebuild)"
 fi
 
 update_phase "$STATUS_KEY" "Verifying local archive..."
 verify_tgz "$LOCAL_ARCHIVE" || { rm -f "$LOCAL_ARCHIVE"; fail "Local archive failed integrity check"; }
+LOCAL_ARCHIVE_VERIFIED=1
 
 COMPRESS_TIME=$((SECONDS - COMPRESS_START))
 ARCHIVE_SIZE=$(du -sh "$LOCAL_ARCHIVE" | cut -f1)
@@ -239,6 +243,10 @@ TRANSFER_TIME=$((SECONDS - TRANSFER_START))
 rm -f "$LOCAL_ARCHIVE"
 
 TOTAL_TIME=$((SECONDS - SCRIPT_START))
-loud "DONE: $ARCHIVE_NAME [$ARCHIVE_SIZE] ($FILE_COUNT files) in $(elapsed "$TOTAL_TIME") [mount: $(elapsed "$MOUNT_TIME"), xfer: $(elapsed "$TRANSFER_TIME")]"
+STATUS_MSG="Files: $FILE_COUNT"
+if [[ "$TAR_HAD_LIVE_CHANGES" -eq 1 ]]; then
+  STATUS_MSG="$STATUS_MSG (live-change warning)"
+fi
+loud "DONE: $ARCHIVE_NAME [$ARCHIVE_SIZE] ($STATUS_MSG) in $(elapsed "$TOTAL_TIME") [mount: $(elapsed "$MOUNT_TIME"), xfer: $(elapsed "$TRANSFER_TIME")]"
 
-record_status "$STATUS_KEY" "OK" "$TOTAL_TIME" "$ARCHIVE_NAME" "$ARCHIVE_SIZE" "Files: $FILE_COUNT" "$LOG"
+record_status "$STATUS_KEY" "OK" "$TOTAL_TIME" "$ARCHIVE_NAME" "$ARCHIVE_SIZE" "$STATUS_MSG" "$LOG"

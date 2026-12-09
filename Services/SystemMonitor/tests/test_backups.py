@@ -322,6 +322,22 @@ def test_backup_activity_records_control_actions(rig):
         'stop_unit', 'run_job', 'run_target', 'run_all',
     ]
 
+    page1 = client.get(BASE + '/backups/activity?page=1&per_page=5').json
+    assert page1['total'] == 8
+    assert page1['page'] == 1
+    assert page1['pages'] == 2
+    assert len(page1['entries']) == 5
+    assert [entry['action'] for entry in page1['entries']] == actions[:5]
+
+    page2 = client.get(BASE + '/backups/activity?page=2&per_page=5').json
+    assert page2['page'] == 2
+    assert len(page2['entries']) == 3
+    assert [entry['action'] for entry in page2['entries']] == actions[5:8]
+
+    clamped = client.get(BASE + '/backups/activity?page=99&per_page=5').json
+    assert clamped['page'] == 2
+    assert len(clamped['entries']) == 3
+
 
 def test_backup_bridge_missing_socket_returns_503(rig, tmp_path):
     service, source, writer = rig([row(9)])

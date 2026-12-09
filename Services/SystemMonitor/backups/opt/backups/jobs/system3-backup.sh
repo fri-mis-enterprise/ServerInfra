@@ -21,11 +21,17 @@ PLACEMENT_DATABASES="$BASE/Placement/Databases"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 MOUNT_POINT="/tmp/vfp_dest_${TARGET}_${TIMESTAMP}_$$"
 LOG="$BACKUP_LOG_DIR/system3_${TARGET}_${TIMESTAMP}.log"
+ARCHIVE_NAME="VFP_Backup_${TIMESTAMP}.tar.gz"
+LOCAL_ARCHIVE="$BACKUP_STAGING_DIR/${ARCHIVE_NAME}.${TARGET}.$$"
+LOCAL_ARCHIVE_VERIFIED=0
 FILE_LIST=""
 SCRIPT_START=$SECONDS
 
 cleanup() {
   rm -f "$FILE_LIST" 2>/dev/null || true
+  if [[ "$LOCAL_ARCHIVE_VERIFIED" -eq 0 && -n "$LOCAL_ARCHIVE" ]]; then
+    rm -f "$LOCAL_ARCHIVE" 2>/dev/null || true
+  fi
   unmount_cifs_share "$MOUNT_POINT"
   clear_running "$STATUS_KEY"
 }
@@ -42,25 +48,19 @@ fail() {
 
 record_running "$STATUS_KEY" "$LOG" "Waiting for lock..."
 acquire_lock "vfp_backup" || fail "Timed out waiting for another System3 backup to finish"
-update_phase "$STATUS_KEY" "Mounting //$DEST_IP/VFP_DATA_BACKUP..."
+update_phase "$STATUS_KEY" "Discovering VFP files..."
 
 loud "========================================"
 loud "SYSTEM3 (VFP) BACKUP STARTED (target: $TARGET)"
 log "Host      : $(uname -n)"
 log "Source    : $BASE"
+log "Staging   : $BACKUP_STAGING_DIR"
 log "Dest      : //$DEST_IP/VFP_DATA_BACKUP"
 log "Timestamp : $TIMESTAMP"
 
 mountpoint -q "$BASE" 2>/dev/null || fail "Source is not mounted: $BASE"
-
-MOUNT_START=$SECONDS
-mount_cifs_share "//$DEST_IP/VFP_DATA_BACKUP" "$MOUNT_POINT" "$CRED_FILE" \
-  || fail "Could not mount //$DEST_IP/VFP_DATA_BACKUP"
-MOUNT_TIME=$((SECONDS - MOUNT_START))
-
-ARCHIVE_NAME="VFP_Backup_${TIMESTAMP}.tar.gz"
-REMOTE_TEMP="$MOUNT_POINT/${ARCHIVE_NAME}.part"
-REMOTE_ARCHIVE="$MOUNT_POINT/$ARCHIVE_NAME"
+[[ -w "$BACKUP_STAGING_DIR" ]] || fail "Staging directory is not writable: $BACKUP_STAGING_DIR"
+log "Staging free space: $(df -h "$BACKUP_STAGING_DIR" | awk 'NR==2 {print $4}')"
 
 FILE_LIST=$(mktemp)
 backed_up=0
@@ -114,27 +114,61 @@ DISCOVERY_TIME=$((SECONDS - DISCOVERY_START))
 loud "Selected $file_count files from $backed_up directories in $(elapsed "$DISCOVERY_TIME")"
 
 COMPRESS_START=$SECONDS
-update_phase "$STATUS_KEY" "Compressing $file_count files to $DEST_IP..."
-loud "Compressing directly to destination (.part)..."
-rm -f "$REMOTE_TEMP"
+update_phase "$STATUS_KEY" "Compressing $file_count files locally..."
+loud "Compressing $file_count files locally..."
+rm -f "$LOCAL_ARCHIVE"
 
-mapfile -t TAR_COMP < <(tar_compress_args)
-if ! tar -cf "$REMOTE_TEMP" "${TAR_COMP[@]}" -C "$BASE" --null -T "$FILE_LIST" >> "$LOG" 2>&1; then
+if ! tar_create_live_safe "$LOCAL_ARCHIVE" -C "$BASE" --null -T "$FILE_LIST"; then
+  rm -f "$LOCAL_ARCHIVE"
+  fail "tar compression failed (exit $TAR_LAST_RC)"
+fi
+
+update_phase "$STATUS_KEY" "Verifying local archive..."
+verify_tgz "$LOCAL_ARCHIVE" || {
+  rm -f "$LOCAL_ARCHIVE"
+  fail "Local archive failed integrity check"
+}
+LOCAL_ARCHIVE_VERIFIED=1
+
+COMPRESS_TIME=$((SECONDS - COMPRESS_START))
+ARCHIVE_SIZE=$(du -sh "$LOCAL_ARCHIVE" 2>/dev/null | cut -f1)
+loud "Compression + check completed in $(elapsed "$COMPRESS_TIME") [$ARCHIVE_SIZE]"
+
+MOUNT_START=$SECONDS
+update_phase "$STATUS_KEY" "Mounting //$DEST_IP/VFP_DATA_BACKUP..."
+mount_cifs_share "//$DEST_IP/VFP_DATA_BACKUP" "$MOUNT_POINT" "$CRED_FILE" \
+  || fail "Could not mount //$DEST_IP/VFP_DATA_BACKUP (local archive retained: $LOCAL_ARCHIVE)"
+MOUNT_TIME=$((SECONDS - MOUNT_START))
+
+REMOTE_TEMP="$MOUNT_POINT/${ARCHIVE_NAME}.part"
+REMOTE_ARCHIVE="$MOUNT_POINT/$ARCHIVE_NAME"
+
+TRANSFER_START=$SECONDS
+update_phase "$STATUS_KEY" "Transferring [$ARCHIVE_SIZE] to $DEST_IP..."
+loud "Transferring archive to destination..."
+rm -f "$REMOTE_TEMP"
+if ! cp "$LOCAL_ARCHIVE" "$REMOTE_TEMP" >> "$LOG" 2>&1; then
   rm -f "$REMOTE_TEMP"
-  fail "tar compression failed"
+  fail "Transfer failed (local archive retained: $LOCAL_ARCHIVE)"
 fi
 
 update_phase "$STATUS_KEY" "Verifying remote archive..."
 verify_tgz "$REMOTE_TEMP" || {
   rm -f "$REMOTE_TEMP"
-  fail "Remote archive failed integrity check"
+  fail "Remote archive failed integrity check (local archive retained: $LOCAL_ARCHIVE)"
 }
 
-mv "$REMOTE_TEMP" "$REMOTE_ARCHIVE" >> "$LOG" 2>&1 || fail "Could not finalize remote archive"
+mv "$REMOTE_TEMP" "$REMOTE_ARCHIVE" >> "$LOG" 2>&1 \
+  || fail "Could not finalize remote archive (local archive retained: $LOCAL_ARCHIVE)"
 
-COMPRESS_TIME=$((SECONDS - COMPRESS_START))
-ARCHIVE_SIZE=$(du -sh "$REMOTE_ARCHIVE" 2>/dev/null | cut -f1)
+TRANSFER_TIME=$((SECONDS - TRANSFER_START))
+rm -f "$LOCAL_ARCHIVE"
+
 TOTAL_TIME=$((SECONDS - SCRIPT_START))
+STATUS_MSG="Files: $file_count, Dirs: $backed_up"
+if [[ "$TAR_HAD_LIVE_CHANGES" -eq 1 ]]; then
+  STATUS_MSG="$STATUS_MSG (live-change warning)"
+fi
 
-loud "DONE: $ARCHIVE_NAME [$ARCHIVE_SIZE] ($file_count files, $backed_up dirs) in $(elapsed "$TOTAL_TIME") [mount: $(elapsed "$MOUNT_TIME"), comp+check: $(elapsed "$COMPRESS_TIME")]"
-record_status "$STATUS_KEY" "OK" "$TOTAL_TIME" "$ARCHIVE_NAME" "$ARCHIVE_SIZE" "Files: $file_count, Dirs: $backed_up" "$LOG"
+loud "DONE: $ARCHIVE_NAME [$ARCHIVE_SIZE] ($STATUS_MSG) in $(elapsed "$TOTAL_TIME") [comp+check: $(elapsed "$COMPRESS_TIME"), mount: $(elapsed "$MOUNT_TIME"), xfer: $(elapsed "$TRANSFER_TIME")]"
+record_status "$STATUS_KEY" "OK" "$TOTAL_TIME" "$ARCHIVE_NAME" "$ARCHIVE_SIZE" "$STATUS_MSG" "$LOG"
