@@ -5,6 +5,6 @@ WORKDIR /app
 COPY scanner /app/scanner
 COPY web /app/web
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN chmod -R a+rX /app
 EXPOSE 3000
 CMD ["/app/entrypoint.sh"]

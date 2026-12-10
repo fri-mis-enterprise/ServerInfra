@@ -1,6 +1,7 @@
 services:
   fast-audit:
     build: .
+    user: "1000:1000"
     restart: unless-stopped
     env_file: .env
     environment:
